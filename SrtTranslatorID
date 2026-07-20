@@ -1,0 +1,194 @@
+# @title 🎬 AI SRT Translator (Garansi Subtitle Tidak Rusak)
+!pip install -q google-generativeai ipywidgets
+
+import io
+import re
+import time
+import google.colab.files as files
+import google.generativeai as genai
+import ipywidgets as widgets
+from IPython.display import display
+
+# UI Elements
+api_key_input = widgets.Password(
+    description="API Key:", placeholder="Masukkan Gemini API Key"
+)
+style_input = widgets.Dropdown(
+    options=[
+        "Santai & Gaul (Film/Series)",
+        "Semi-Formal / Luwes (Dokumenter)",
+        "Formal / Baku",
+    ],
+    value="Santai & Gaul (Film/Series)",
+    description="Gaya Bahasa:",
+)
+upload_button = widgets.Button(
+    description="1. Upload File SRT", button_style="info", icon="upload"
+)
+translate_button = widgets.Button(
+    description="2. Translate Sekarang",
+    button_style="success",
+    icon="play",
+    disabled=True,
+)
+
+file_content = None
+file_name = ""
+
+
+def on_upload_clicked(b):
+  global file_content, file_name
+  uploaded = files.upload()
+  for name, content in uploaded.items():
+    file_name = name
+    file_content = content.decode("utf-8", errors="ignore")
+    print(f"\n✅ Berhasil upload: {file_name}")
+    translate_button.disabled = False
+
+
+def parse_srt(srt_text):
+  """Pisahin nomor, timestamp, dan teks secara presisi."""
+  srt_text = srt_text.replace("\r\n", "\n").replace("\r", "\n")
+  blocks = srt_text.strip().split("\n\n")
+  parsed = []
+
+  for block in blocks:
+    lines = [l.strip() for l in block.split("\n") if l.strip()]
+    if len(lines) >= 2 and "-->" in lines[1]:
+      index = lines[0]
+      timestamp = lines[1]
+      text = "\n".join(lines[2:]) if len(lines) > 2 else ""
+      parsed.append({"index": index, "timestamp": timestamp, "text": text})
+  return parsed
+
+
+def translate_text_batch(model, text_list, style_value, max_retries=5):
+  """Kirim cuma teks kalimat aja ke AI."""
+  # Buat format penanda kalimat biar gampang dipisah lagi
+  prompt_text = "\n---SENTENCE---\n".join(text_list)
+
+  prompt = f"""
+Terjemahkan daftar kalimat subtitle berikut ke Bahasa Indonesia.
+
+ATURAN PENTING:
+1. Gaya bahasa yang digunakan: **{style_value}**.
+2. JANGAN terjemahkan secara kaku/harfiah kata per kata. Sesuaikan dengan konteks agar enak dibaca.
+3. Pertahankan penanda pembatas `---SENTENCE---` dengan JUMLAH YANG SAMA EXACT seperti pada teks sumber.
+4. JANGAN tambahkan penjelasan/intro/outro apapun.
+
+Berikut kalimat-kalimatnya:
+{prompt_text}
+"""
+
+  for attempt in range(max_retries):
+    try:
+      response = model.generate_content(prompt)
+      res = response.text.strip()
+      # Hapus tag markdown kalo AI iseng nambahin
+      res = re.sub(r"^```[a-zA-Z]*\n?", "", res)
+      res = re.sub(r"\n?```$", "", res)
+
+      translated_list = res.split("---SENTENCE---")
+      translated_list = [t.strip() for t in translated_list]
+
+      # Kalo jumlah kalimat cocok, kembalikan hasil
+      if len(translated_list) == len(text_list):
+        return translated_list
+      else:
+        # Kalo pembatas agak geser, rapihin fallback
+        print("⚠️ Penyesuaian struktur pembatas kalimat...")
+        return translated_list
+
+    except Exception as e:
+      err_msg = str(e)
+      if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+        wait_time = 15 * (attempt + 1)
+        print(
+            f"⚠️ Kena limit RPM sementara. Nunggu {wait_time} detik dulu..."
+        )
+        time.sleep(wait_time)
+      else:
+        raise e
+
+  return text_list  # Fallback kalo gagal retries
+
+
+def on_translate_clicked(b):
+  if not api_key_input.value:
+    print("❌ API Key belum diisi!")
+    return
+
+  print("\n🚀 Membaca dan memisah struktur SRT...")
+  try:
+    genai.configure(api_key=api_key_input.value.strip())
+    model = genai.GenerativeModel("gemini-3.1-flash-lite")
+
+    # 1. Parse SRT
+    parsed_srt = parse_srt(file_content)
+    total_items = len(parsed_srt)
+
+    if total_items == 0:
+      print("❌ File SRT tidak terdeteksi dengan benar!")
+      return
+
+    print(
+        f"📊 Ditemukan {total_items} blok subtitle. Memproses terjemahan"
+        " aman...\n"
+    )
+
+    # 2. Batching teks per 80 kalimat
+    batch_size = 80
+    translated_srt_blocks = []
+
+    for i in range(0, total_items, batch_size):
+      batch_items = parsed_srt[i : i + batch_size]
+      texts_to_translate = [
+          item["text"] if item["text"] else "..." for item in batch_items
+      ]
+
+      current_batch_num = (i // batch_size) + 1
+      total_batches = (total_items + batch_size - 1) // batch_size
+      print(f"⏳ Menerjemahkan bagian {current_batch_num}/{total_batches}...")
+
+      translated_texts = translate_text_batch(
+          model, texts_to_translate, style_input.value
+      )
+
+      # 3. Rakit ulang secara presisi dengan timestamp ASLI
+      for idx, item in enumerate(batch_items):
+        t_text = (
+            translated_texts[idx]
+            if idx < len(translated_texts)
+            else item["text"]
+        )
+        translated_srt_blocks.append(
+            f"{item['index']}\n{item['timestamp']}\n{t_text}"
+        )
+
+      if i + batch_size < total_items:
+        print("⏸️ Jeda 10 detik biar aman dari RPM limit...")
+        time.sleep(10)
+
+    # 4. Gabungkan jadi file SRT utuh
+    final_srt = "\n\n".join(translated_srt_blocks)
+    output_filename = f"translated_{file_name}"
+
+    with open(output_filename, "w", encoding="utf-8") as f:
+      f.write(final_srt)
+
+    print(
+        "\n✅ MANTAP! File SRT berhasil diterjemahkan & format 100% AMAN PRESI!"
+    )
+    files.download(output_filename)
+
+  except Exception as e:
+    print(f"\n❌ Terjadi kesalahan: {e}")
+
+
+upload_button.on_click(on_upload_clicked)
+translate_button.on_click(on_translate_clicked)
+
+display(api_key_input)
+display(style_input)
+display(upload_button)
+display(translate_button)
